@@ -1,8 +1,8 @@
-
 name: 만능뷰어 공개 지식 수집
 on:
   schedule:
     - cron: '20 18 * * *' # 03:20 KST next day
+    - cron: '20 19 * * *' # 04:20 KST fallback; skips already completed date
   workflow_dispatch:
 permissions:
   contents: write
@@ -19,7 +19,7 @@ jobs:
         run: |
           python3 - <<'PY'
           """All Viewer public reference collector. No personal files, API keys, or image downloads."""
-          import datetime as dt, hashlib, json, pathlib, re, time, unicodedata, urllib.parse, urllib.request, zlib
+          import datetime as dt, hashlib, json, pathlib, re, time, unicodedata, urllib.parse, urllib.request, urllib.error, email.utils, zlib
           ROOT=pathlib.Path.cwd()
           PACKS=ROOT/'packs'
           MANIFEST=ROOT/'manifest.json'
@@ -30,6 +30,9 @@ jobs:
           MAX_RESPONSE=512*1024
           MAX_RAW=512*1024
           MAX_PACKS=1460
+          RUN_CUTOFF=time.monotonic()+9*60
+          DEFERRED=set()
+          class TemporaryUnavailable(RuntimeError): pass
           SOURCES={
            'terms':['토목공학','건축공학','측량학','측량','건축','도로','교량','구조공학','지반공학','수리학','수문학','건설','건설기계','콘크리트','건축재료','철도','터널','환경공학','산업 안전','공학'],
            'photos':['포유류','조류','곤충','물고기','식물','꽃','나무','과일','채소','자동차','자동차 모델','건설기계','농기계','공구','가전제품','컴퓨터 하드웨어','악기','가구','카메라','건축물','교량','도로','비행기','선박']
@@ -40,16 +43,50 @@ jobs:
           def save(path, value):
            tmp=path.with_suffix(path.suffix+'.tmp');tmp.write_bytes(dump(value));tmp.replace(path)
           def read(path, default): return json.loads(path.read_text('utf-8')) if path.exists() else default
+          def retry_delay(header, attempt):
+           delay=15*(2**attempt)
+           if header:
+            try: delay=max(delay,int(header))
+            except ValueError:
+             try:
+              when=email.utils.parsedate_to_datetime(header)
+              if when.tzinfo is None: when=when.replace(tzinfo=dt.timezone.utc)
+              delay=max(delay,(when-dt.datetime.now(dt.timezone.utc)).total_seconds())
+             except (ValueError,TypeError,OverflowError): pass
+           return delay
           def fetch(url, args):
+           host=urllib.parse.urlsplit(url).netloc
+           if host in DEFERRED: raise TemporaryUnavailable(host+' deferred until next run')
            args={**args,'format':'json','maxlag':'5'}
-           req=urllib.request.Request(url+'?'+urllib.parse.urlencode(args),headers={'User-Agent':'AllViewerKnowledge/1.0 (public Korean reference data; https://github.com/newkhc55-maker/all-viewer-knowledge)'})
-           time.sleep(1.0)
-           with urllib.request.urlopen(req,timeout=25) as res:
-            raw=res.read(MAX_RESPONSE+1)
-           if len(raw)>MAX_RESPONSE: raise ValueError('response too large')
-           result=json.loads(raw)
-           if result.get('error'): raise RuntimeError('Wikimedia API error: '+str(result['error'].get('code','unknown')))
-           return result
+           req=urllib.request.Request(url+'?'+urllib.parse.urlencode(args),headers={'User-Agent':'AllViewerKnowledge/1.1 (public Korean reference data; https://github.com/newkhc55-maker/all-viewer-knowledge)'})
+           for attempt in range(3):
+            if time.monotonic()+30>=RUN_CUTOFF:
+             raise TemporaryUnavailable('Collection time limit reached')
+            time.sleep(1.0)
+            retry_after=None
+            try:
+             with urllib.request.urlopen(req,timeout=25) as res:
+              retry_after=res.headers.get('Retry-After')
+              raw=res.read(MAX_RESPONSE+1)
+             if len(raw)>MAX_RESPONSE: raise ValueError('response too large')
+             result=json.loads(raw)
+             if not result.get('error'): return result
+             reason=str(result['error'].get('code','unknown'))
+             if reason not in ('maxlag','ratelimited','readonly'): raise RuntimeError('Wikimedia API error: '+reason)
+            except urllib.error.HTTPError as exc:
+             if exc.code not in (429,502,503,504): raise
+             retry_after=exc.headers.get('Retry-After') if exc.headers else None
+             reason='HTTP '+str(exc.code)
+             exc.close()
+            except (urllib.error.URLError,TimeoutError,ConnectionError) as exc:
+             reason='Temporary network error: '+type(exc).__name__
+            if attempt==2: break
+            delay=retry_delay(retry_after,attempt)
+            if delay>120 or time.monotonic()+delay+30>=RUN_CUTOFF: break
+            print(f'{host}: {reason}; retrying after {delay:.0f}s',flush=True)
+            time.sleep(delay)
+           DEFERRED.add(host)
+           raise TemporaryUnavailable(f'{host}: {reason}; deferred until next run')
           def initial(kind): return {'queue':[{'category':x,'depth':0} for x in SOURCES[kind]],'seen':SOURCES[kind].copy(),'ids':[],'names':[],'exhausted':''}
           def clean(s,n):
            return ' '.join(str(s or '').split())[:n]
@@ -69,7 +106,7 @@ jobs:
            for x in [title,*[clean(a.get('value'),80) for a in entity.get('aliases',{}).get('ko',[])[:4]]]:
             if x and normalized(x)!=normalized(name) and x not in aliases: aliases.append(x)
            return [qid,name,desc,aliases[:2],clean(category,100),date]
-          def collect_kind(kind, state, date, getter=fetch):
+          def collect_kind(kind, state, date, getter=fetch, busy=None):
            if not state['queue'] and state.get('exhausted') and (dt.date.fromisoformat(date)-dt.date.fromisoformat(state['exhausted'])).days>=30:
             fresh=initial(kind);state.update(queue=fresh['queue'],seen=fresh['seen'],exhausted='')
            ids=set(state['ids']);names=set(state['names']);seen=set(state['seen']);rows=[]
@@ -78,12 +115,18 @@ jobs:
             current=state['queue'][0];cat=current['category']
             args={'action':'query','list':'categorymembers','cmtitle':'분류:'+cat,'cmtype':'page|subcat','cmnamespace':'0|14','cmprop':'ids|title|type','cmlimit':min(20,MAX_PER_KIND-len(rows),MAX_ROWS-len(ids))}
             args.update(current.get('continuation',{}))
-            found=getter('https://ko.wikipedia.org/w/api.php',args)
+            try: found=getter('https://ko.wikipedia.org/w/api.php',args)
+            except TemporaryUnavailable as exc:
+             if busy is not None: busy.append(f'{kind}: {exc}')
+             print(f'Paused {kind}: {exc}',flush=True);break
             members=found.get('query',{}).get('categorymembers')
             if not isinstance(members,list): raise ValueError('invalid category response')
             titles=[clean(x.get('title'),100) for x in members if x.get('ns')==0 and x.get('title') and '|' not in x['title'] and len(x['title'])<=100]
             if titles:
-             records=getter('https://www.wikidata.org/w/api.php',{'action':'wbgetentities','sites':'kowiki','titles':'|'.join(titles),'props':'labels|descriptions|aliases|sitelinks','languages':'ko','sitefilter':'kowiki'})
+             try: records=getter('https://www.wikidata.org/w/api.php',{'action':'wbgetentities','sites':'kowiki','titles':'|'.join(titles),'props':'labels|descriptions|aliases|sitelinks','languages':'ko','sitefilter':'kowiki'})
+             except TemporaryUnavailable as exc:
+              if busy is not None: busy.append(f'{kind}: {exc}')
+              print(f'Paused {kind}: {exc}',flush=True);break
              entities=records.get('entities')
              if not isinstance(entities,dict): raise ValueError('invalid Wikidata response')
              chosen={normalized(t) for t in titles}
@@ -113,8 +156,11 @@ jobs:
            if state['lastRun']==date: print('Already completed today');return
            if manifest.get('lastRun')!=state['lastRun']: raise ValueError('state and manifest mismatch; no overwrite')
            if len(manifest['packs'])>=MAX_PACKS: raise ValueError('pack limit reached; archive before further collection')
-           # No state is published if either source request fails. Git commit is atomic for all files.
-           results={k:collect_kind(k,state[k],date) for k in ('terms','photos')}
+           # Preserve valid partial results; never publish an empty run caused by server congestion.
+           busy=[]
+           results={k:collect_kind(k,state[k],date,busy=busy) for k in ('terms','photos')}
+           if busy and not any(results.values()):
+            raise RuntimeError('Public API temporarily unavailable; no data published. Next scheduled run will retry.')
            if results['terms'] or results['photos']:
             raw=dump({'format':'ALL_VIEWER_CLOUD_PACK_V1','date':date,**results})
             if len(raw)>MAX_RAW: raise ValueError('pack raw size exceeds limit')
@@ -124,8 +170,9 @@ jobs:
             (ROOT/path).write_bytes(data)
             manifest['packs'].append({'date':date,'path':path,'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data),'rawBytes':len(raw),'terms':len(results['terms']),'photos':len(results['photos'])})
            state['lastRun']=date;manifest.update(lastRun=date,terms=len(state['terms']['ids']),photos=len(state['photos']['ids']),lastTerms=len(results['terms']),lastPhotos=len(results['photos']))
+           manifest.update(partial=bool(busy),warnings=busy)
            save(STATE,state);save(MANIFEST,manifest)
-           print(f"Completed {date}: terms {len(results['terms'])}, photo references {len(results['photos'])}")
+           print(f"{'Partial collection' if busy else 'Completed'} {date}: terms {len(results['terms'])}, photo references {len(results['photos'])}")
           if __name__=='__main__': main()
           PY
       - name: 공개 데이터 저장
@@ -138,3 +185,4 @@ jobs:
             git commit -m 'Update public knowledge data'
             git push
           fi
+
