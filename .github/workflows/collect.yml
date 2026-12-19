@@ -1,1 +1,140 @@
 
+name: 만능뷰어 공개 지식 수집
+on:
+  schedule:
+    - cron: '20 18 * * *' # 03:20 KST next day
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: public-knowledge-collector
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: 전문용어·사진 참고 지식 수집
+        run: |
+          python3 - <<'PY'
+          """All Viewer public reference collector. No personal files, API keys, or image downloads."""
+          import datetime as dt, hashlib, json, pathlib, re, time, unicodedata, urllib.parse, urllib.request, zlib
+          ROOT=pathlib.Path.cwd()
+          PACKS=ROOT/'packs'
+          MANIFEST=ROOT/'manifest.json'
+          STATE=ROOT/'collector-state.json'
+          MAX_PER_KIND=100
+          MAX_ROWS=40000
+          MAX_PAGES=12
+          MAX_RESPONSE=512*1024
+          MAX_RAW=512*1024
+          MAX_PACKS=1460
+          SOURCES={
+           'terms':['토목공학','건축공학','측량학','측량','건축','도로','교량','구조공학','지반공학','수리학','수문학','건설','건설기계','콘크리트','건축재료','철도','터널','환경공학','산업 안전','공학'],
+           'photos':['포유류','조류','곤충','물고기','식물','꽃','나무','과일','채소','자동차','자동차 모델','건설기계','농기계','공구','가전제품','컴퓨터 하드웨어','악기','가구','카메라','건축물','교량','도로','비행기','선박']
+          }
+          def day_now(): return (dt.datetime.now(dt.timezone.utc)+dt.timedelta(hours=9)).date().isoformat()
+          def normalized(value): return ''.join(c for c in unicodedata.normalize('NFKC',value).lower() if c.isalnum())
+          def dump(value): return json.dumps(value,ensure_ascii=False,separators=(',',':'),sort_keys=True).encode('utf-8')
+          def save(path, value):
+           tmp=path.with_suffix(path.suffix+'.tmp');tmp.write_bytes(dump(value));tmp.replace(path)
+          def read(path, default): return json.loads(path.read_text('utf-8')) if path.exists() else default
+          def fetch(url, args):
+           args={**args,'format':'json','maxlag':'5'}
+           req=urllib.request.Request(url+'?'+urllib.parse.urlencode(args),headers={'User-Agent':'AllViewerKnowledge/1.0 (public Korean reference data; https://github.com/newkhc55-maker/all-viewer-knowledge)'})
+           time.sleep(1.0)
+           with urllib.request.urlopen(req,timeout=25) as res:
+            raw=res.read(MAX_RESPONSE+1)
+           if len(raw)>MAX_RESPONSE: raise ValueError('response too large')
+           result=json.loads(raw)
+           if result.get('error'): raise RuntimeError('Wikimedia API error: '+str(result['error'].get('code','unknown')))
+           return result
+          def initial(kind): return {'queue':[{'category':x,'depth':0} for x in SOURCES[kind]],'seen':SOURCES[kind].copy(),'ids':[],'names':[],'exhausted':''}
+          def clean(s,n):
+           return ' '.join(str(s or '').split())[:n]
+          def category_allowed(c):
+           return bool(c and len(c)<=100 and not re.search(r'위키백과|위키미디어|동음이의|문서|틀|정리|분류되지|사용자|유지 보수|[0-9]{3,4}년',c))
+          def entity_row(entity, chosen, date, kind, category):
+           qid=entity.get('id','')
+           if not re.fullmatch(r'Q[1-9][0-9]{0,15}',qid): return None
+           name=clean(entity.get('labels',{}).get('ko',{}).get('value'),100)
+           desc=clean(entity.get('descriptions',{}).get('ko',{}).get('value'),300)
+           title=clean(entity.get('sitelinks',{}).get('kowiki',{}).get('title'),100)
+           if not name or len(normalized(name))<2 or not desc or normalized(title) not in chosen: return None
+           if re.search(r'동음이의|위키미디어|목록 문서|위키백과|분류 문서|의 등장인물',desc): return None
+           if kind=='terms' and re.search(r'대한민국의 .*인|일본의 .*인|미국의 .*인|출생|사망|회사|기업|정당|가수|배우|선수|정치인|작가|소설가',desc): return None
+           if kind=='photos' and re.search(r'출생|사망|정당|정치인|가수|배우|선수|작가|소설가',desc): return None
+           aliases=[]
+           for x in [title,*[clean(a.get('value'),80) for a in entity.get('aliases',{}).get('ko',[])[:4]]]:
+            if x and normalized(x)!=normalized(name) and x not in aliases: aliases.append(x)
+           return [qid,name,desc,aliases[:2],clean(category,100),date]
+          def collect_kind(kind, state, date, getter=fetch):
+           if not state['queue'] and state.get('exhausted') and (dt.date.fromisoformat(date)-dt.date.fromisoformat(state['exhausted'])).days>=30:
+            fresh=initial(kind);state.update(queue=fresh['queue'],seen=fresh['seen'],exhausted='')
+           ids=set(state['ids']);names=set(state['names']);seen=set(state['seen']);rows=[]
+           for _ in range(MAX_PAGES):
+            if not state['queue'] or len(rows)>=MAX_PER_KIND or len(ids)>=MAX_ROWS: break
+            current=state['queue'][0];cat=current['category']
+            args={'action':'query','list':'categorymembers','cmtitle':'분류:'+cat,'cmtype':'page|subcat','cmnamespace':'0|14','cmprop':'ids|title|type','cmlimit':min(20,MAX_PER_KIND-len(rows),MAX_ROWS-len(ids))}
+            args.update(current.get('continuation',{}))
+            found=getter('https://ko.wikipedia.org/w/api.php',args)
+            members=found.get('query',{}).get('categorymembers')
+            if not isinstance(members,list): raise ValueError('invalid category response')
+            titles=[clean(x.get('title'),100) for x in members if x.get('ns')==0 and x.get('title') and '|' not in x['title'] and len(x['title'])<=100]
+            if titles:
+             records=getter('https://www.wikidata.org/w/api.php',{'action':'wbgetentities','sites':'kowiki','titles':'|'.join(titles),'props':'labels|descriptions|aliases|sitelinks','languages':'ko','sitefilter':'kowiki'})
+             entities=records.get('entities')
+             if not isinstance(entities,dict): raise ValueError('invalid Wikidata response')
+             chosen={normalized(t) for t in titles}
+             for entity in entities.values():
+              row=entity_row(entity,chosen,date,kind,cat)
+              if not row or row[0] in ids or normalized(row[1]) in names: continue
+              ids.add(row[0]);names.add(normalized(row[1]));rows.append(row)
+              if len(rows)>=MAX_PER_KIND or len(ids)>=MAX_ROWS: break
+            for x in members:
+             if x.get('ns')!=14 or current['depth']>=2 or len(seen)>=800: continue
+             name=clean(x.get('title'),110).removeprefix('분류:')
+             if category_allowed(name) and name not in seen: seen.add(name);state['queue'].append({'category':name,'depth':current['depth']+1})
+            con=found.get('continue',{})
+            if isinstance(con,dict) and isinstance(con.get('cmcontinue'),str) and len(con['cmcontinue'])<500:
+             current['continuation']={k:v for k,v in con.items() if k in ('continue','cmcontinue') and isinstance(v,str)}
+             # round-robin fields to cover all categories
+             state['queue'].append(state['queue'].pop(0))
+            else: state['queue'].pop(0)
+           state['ids']=sorted(ids);state['names']=sorted(names);state['seen']=sorted(seen)
+           if not state['queue']: state['exhausted']=date
+           return rows
+          def main():
+           date=day_now()
+           PACKS.mkdir(exist_ok=True)
+           manifest=read(MANIFEST,{'format':'ALL_VIEWER_CLOUD_MANIFEST_V1','packs':[],'lastRun':'','terms':0,'photos':0})
+           state=read(STATE,{'lastRun':'','terms':initial('terms'),'photos':initial('photos')})
+           if state['lastRun']==date: print('Already completed today');return
+           if manifest.get('lastRun')!=state['lastRun']: raise ValueError('state and manifest mismatch; no overwrite')
+           if len(manifest['packs'])>=MAX_PACKS: raise ValueError('pack limit reached; archive before further collection')
+           # No state is published if either source request fails. Git commit is atomic for all files.
+           results={k:collect_kind(k,state[k],date) for k in ('terms','photos')}
+           if results['terms'] or results['photos']:
+            raw=dump({'format':'ALL_VIEWER_CLOUD_PACK_V1','date':date,**results})
+            if len(raw)>MAX_RAW: raise ValueError('pack raw size exceeds limit')
+            comp=zlib.compressobj(level=9,wbits=-15);data=comp.compress(raw)+comp.flush()
+            path='packs/'+date+'.avdata'
+            if (ROOT/path).exists(): raise ValueError('pack already exists; no overwrite')
+            (ROOT/path).write_bytes(data)
+            manifest['packs'].append({'date':date,'path':path,'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data),'rawBytes':len(raw),'terms':len(results['terms']),'photos':len(results['photos'])})
+           state['lastRun']=date;manifest.update(lastRun=date,terms=len(state['terms']['ids']),photos=len(state['photos']['ids']),lastTerms=len(results['terms']),lastPhotos=len(results['photos']))
+           save(STATE,state);save(MANIFEST,manifest)
+           print(f"Completed {date}: terms {len(results['terms'])}, photo references {len(results['photos'])}")
+          if __name__=='__main__': main()
+          PY
+      - name: 공개 데이터 저장
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- collector-state.json manifest.json
+          if compgen -G "packs/*.avdata" > /dev/null; then git add -- packs/; fi
+          if ! git diff --cached --quiet; then
+            git commit -m 'Update public knowledge data'
+            git push
+          fi
